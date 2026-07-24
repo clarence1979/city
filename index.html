@@ -105,19 +105,22 @@ input,select{font:inherit;color:var(--text)}
   padding:10px 12px;
 }
 #hud > *{pointer-events:auto}
-#city-card{display:flex;align-items:center;gap:10px;padding:8px 12px;max-width:280px}
+/* Half the old 280px. The name and mayor already ellipsis, so the card
+   simply gets narrower rather than wrapping — which hands ~140px back to
+   the chips and the sustainability ring on the right. */
+#city-card{display:flex;align-items:center;gap:8px;padding:8px 10px;max-width:140px}
 #city-card .emblem{
-  width:36px;height:36px;border-radius:10px;flex:none;object-fit:cover;display:block;
+  width:30px;height:30px;border-radius:10px;flex:none;object-fit:cover;display:block;
   box-shadow:0 2px 8px rgba(0,0,0,.4);
 }
 #city-card .names{min-width:0;text-align:left}
-#city-name{font-family:var(--font-display);font-weight:700;font-size:.95rem;line-height:1.15;
+#city-name{font-family:var(--font-display);font-weight:700;font-size:.86rem;line-height:1.15;
   white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #mayor-name{font-size:.7rem;color:var(--text-3);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #level-wrap{margin-top:3px;display:flex;align-items:center;gap:6px}
 #level-badge{font-family:var(--font-mono);font-size:.62rem;font-weight:700;color:var(--ink);
   background:var(--amber);border-radius:6px;padding:1px 5px;letter-spacing:.02em}
-#xp-track{flex:1;height:5px;border-radius:3px;background:rgba(148,177,222,.18);overflow:hidden;min-width:60px}
+#xp-track{flex:1;height:5px;border-radius:3px;background:rgba(148,177,222,.18);overflow:hidden;min-width:28px}
 #xp-fill{height:100%;width:0%;background:linear-gradient(90deg,var(--amber),#f59e0b);border-radius:3px;transition:width .4s}
 
 #chips{display:flex;flex-wrap:nowrap;gap:0;justify-content:center;max-width:min(870px,64vw);
@@ -631,7 +634,7 @@ kbd{font-family:var(--font-mono);font-size:.68rem;background:rgba(148,177,222,.1
 @media (max-width:640px){
   #hud{flex-wrap:wrap}
   #chips{order:3;max-width:100%;width:100%;justify-content:flex-start;overflow-x:auto;flex-wrap:nowrap}
-  #city-card{max-width:190px}
+  #city-card{max-width:118px}
   .cat{min-width:50px}
 }
 
@@ -1980,7 +1983,7 @@ function newState(cityName, mayorName, mode){
     version:1,
     cityName, mayorName, mode,           // 'guided' | 'sandbox'
     coins:3000, food:45,
-    population:0, popCapacity:0,
+    population:0, popCapacity:0, popServed:1,
     happiness:60,
     waterQuality:100, garbageStockpile:0,
     terrainSeed:(Math.random()*2147483647)|0, clearedTrees:[], riverOff:false,
@@ -2757,7 +2760,7 @@ function computeSustainability(){
 
 /* ---------- why is nobody moving in? ---------- */
 function moveInBlockers(){
-  if(!state.homesBuilt) return [];
+  if(!state.homesBuilt || state.mode==='sandbox') return [];
   const out=[];
   if(state.popCapacity===0)
     out.push('🛣️ no home has a road next to it — homes only work when connected to a road');
@@ -2842,7 +2845,31 @@ function simTick(dt){
   // population dynamics
   computeHappiness();
   const cap = state.popCapacity;
-  if(state.happiness>42 && state.food>0 && state.population<cap){
+  const freeBuild = state.mode==='sandbox';
+  /* Sandbox lets you drop an airport, a mega mall and a factory on turn one.
+     Their combined waste and nuisance sink happiness below the move-in
+     threshold immediately, so a sandbox city could never gain a single
+     resident — the whole mode was unplayable. Happiness is still calculated
+     and still shown, so the pollution lesson is intact; it just no longer
+     bars people from moving in, and nobody leaves. */
+  if(freeBuild){
+    /* Sandbox skips the happiness gate, but not the physics. A city can only
+       house the people its power, water and food actually reach, so the
+       headcount settles at the served fraction of what you have built —
+       rising as you add utilities, falling back if you demolish them.
+       Demand comes from buildings rather than headcount, so this converges
+       instead of oscillating. */
+    const served = Math.max(0, Math.min(1,
+        (state.powerRatio ?? 1)
+      * (state.waterRatio ?? 1)
+      * ((state.homesBuilt||0) > 0
+           ? 1 - Math.min(1,(state.unwatered||0)/state.homesBuilt) : 1)
+      * (state.food>0 ? 1 : 0)));
+    state.popServed = served;
+    const eff = cap*served;
+    if(state.population < eff)      state.population = Math.min(eff, state.population + 0.9*dt);
+    else if(state.population > eff) state.population = Math.max(eff, state.population - 0.6*dt);
+  } else if(state.happiness>42 && state.food>0 && state.population<cap){
     state.population = Math.min(cap, state.population + 0.45*(state.happiness/100)*dt);
   } else if((state.happiness<30 || state.food<=0) && state.population>0){
     state.population = Math.max(0, state.population - 0.08*dt);
@@ -7688,6 +7715,16 @@ const UI = (() => {
     $('chip-coins').classList.toggle('bad',!sandbox&&state.coins<0);
     $('v-pop').textContent=fmt(state.population);
     $('s-pop').textContent='of '+fmt(state.popCapacity)+' capacity';
+    /* In sandbox the limit is rarely the housing — it is usually a utility
+       that has not caught up, so name it instead of repeating the capacity. */
+    if(state.mode==='sandbox' && (state.popServed??1) < 0.995 && (state.homesBuilt||0)>0){
+      const why = state.food<=0                                   ? 'no food'
+                : (state.unwatered||0)>0                          ? 'homes outside water service'
+                : (state.waterRatio??1) < (state.powerRatio??1)   ? 'short of water'
+                :                                                   'short of power';
+      $('s-pop').textContent='of '+fmt(Math.floor(state.popCapacity*(state.popServed??1)))
+        +' housed — '+why;
+    }
     $('v-food').textContent=fmt(state.food);
     const fr=state.foodRate||0;
     const tf=$('t-food');
@@ -7742,7 +7779,7 @@ const UI = (() => {
       $('s-happy').textContent=state.happiness>=75?'thriving':state.happiness>=50?'content':state.happiness>=30?'unhappy':'leaving!';
     } else { $('v-happy').textContent='—'; $('s-happy').textContent='no residents'; }
     $('chip-happy').classList.toggle('warn',state.population>0&&state.happiness<45);
-    const stuck=(state.homesBuilt||0)>0 && state.population<1;
+    const stuck=(state.homesBuilt||0)>0 && state.population<1 && state.mode!=='sandbox';
     $('chip-pop').classList.toggle('warn',stuck);
     if(stuck) $('s-pop').textContent='no one yet — see advisor';
     // ring
